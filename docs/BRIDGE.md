@@ -127,19 +127,36 @@ Music Companion's Sheets (whole books, their tunes, later their backing tracks) 
 | `songbook:tune:<id>` | `{ world, id, rev, row }`, `row` the tune as it travels (Music Companion's `TuneRow`) |
 | `songbook:blob:<key>:<part>` | `{ world, key, part, type, bytes, data }`, `data` binary, at most 1 MiB a part, `part` a number from 0 |
 
-**Blob keys** (`SHEET_BLOB_KEY`): `page.<sheetId>.<n>` (one part, part `0`, `image/png`; `n` the page, a whole number up to 9999 with no leading zero) or `backing.<tuneId>.<16 hex>` (the first 16 lowercase hex characters of the track file's sha-256; parts `0` up to `SHEET_PARTS_MAX - 1`, that is 39, in order; the audio's type). A sheet or tune id inside a key is `[A-Za-z0-9_-]{1,64}`: the Mac's ULIDs and the phone's UUIDs, never a `.` or a `:`. Every key matches `ROW_ID`.
+**Blob keys** (`SHEET_BLOB_KEY`): `page.<sheetId>.<n>` (one part, part `0`, `image/png`; `n` the PDF page, from 1 to 9999 with no leading zero, `0` refused) or `backing.<tuneId>.<16 hex>` (the first 16 lowercase hex characters of the track file's sha-256; parts `0` up to `SHEET_PARTS_MAX - 1`, that is 39, in order; the audio's type). A sheet or tune id inside a key is `[A-Za-z0-9_-]{1,64}`: the Mac's ULIDs and the phone's UUIDs, never a `.` or a `:`. Every key matches `ROW_ID`. Parts count from 0, pages from 1.
 
 **Requests** (the bearer as every other: `401` without it and nothing read; `cache-control: no-store` on every answer):
 
 | Request | Answer |
 |---|---|
-| `GET ?op=sheets&world=songbook&stamp=<s>` | `{ world, stamp, unchanged: true }` when the stamp is the index's; else the index document's fields without its `_id`. `404` before the Mac's first publish (or a document there whose `world` is another's); `400` for a bad world or stamp |
-| `GET ?op=sheetTunes&world=songbook&ids=<a,b,...>` | `{ tunes: [{ id, rev, row }], more? }`, in the order asked. An unknown id is left out. At most 50 ids (`SHEET_TUNES_MAX`); 51, an empty list or id, an id not `ROW_ID`, or the same id twice is `400`. The answer stays under 4 MiB (`SHEET_TUNES_REPLY_MAX_BYTES`): the tunes that fit, in order, and `more` the ids still to ask for, in order (present only when some did not fit). A single tune too big for any answer is left out as an unknown id is, so the phone never asks for it forever |
-| `GET ?op=sheetBlob&world=songbook&key=<key>&part=<n>` | the part's bytes, `content-type` the stored type (an `image/*` or `audio/*` type, else `application/octet-stream`), `x-content-type-options: nosniff`. `404` when absent; `400` on a key that is not `SHEET_BLOB_KEY`, a part that is not a plain number from 0 to 39, or a page part other than 0 |
+| `GET ?op=sheets&world=songbook&stamp=<s>` | `{ world, stamp, unchanged: true }` when the stamp is the index's; else the index document's fields without its `_id`. `stamp` absent or empty both mean no stamp. `404` before the Mac's first publish, for a document there whose `world` is another's, or for an index whose `stamp` is not a string matching `STAMP` (the phone is never handed a stamp it cannot send back). `400` for a bad world or a stamp that is not `STAMP`. An index whose JSON would pass 4 MiB (`SHEET_TUNES_REPLY_MAX_BYTES`) is `500` `{ error: "index too large" }`, never an oversized reply |
+| `GET ?op=sheetTunes&world=songbook&ids=<a,b,...>` | `{ tunes: [{ id, rev, row }], more?, tooBig? }`, in the order asked. An unknown id is in none of the three. At most 50 ids (`SHEET_TUNES_MAX`); 51, an empty list or id, an id not `ROW_ID`, or the same id twice is `400`. The answer stays under 4 MiB: the tunes that fit, in order; `more` the ids still to ask for, in order; `tooBig` the ids whose tune alone is too big for any answer, never worth asking for again. `more` and `tooBig` are sent only when not empty |
+| `GET ?op=sheetBlob&world=songbook&key=<key>&part=<n>` | the part's bytes, with `content-type` the stored type only when it is exactly one of `SHEET_BLOB_TYPES` (`image/png`, `audio/mp4`, `audio/aac`, `audio/mpeg`, `audio/wav`, `audio/aiff`), else `application/octet-stream` (`image/svg+xml` included); always `x-content-type-options: nosniff`, `content-security-policy: default-src 'none'; sandbox` and `content-disposition: attachment`. `404` when absent, empty, or when a stored `bytes` is present and is not the real length of `data`; `400` on a key that is not `SHEET_BLOB_KEY`, a part that is not a plain number from 0 to 39, or a page part other than 0 |
 
-**The blob guard.** The function builds the blob's id itself, `<world>:blob:<key>:<part>`, from the checked key and part, so no key can spell `songbook:index` or `songbook:tune:<id>` (`index`, `tune:<id>` and anything with a `:` are refused with `400` before the database is reached). The document found must also say it is that blob part (`world`, `key` and `part` equal to the request's, `data` bytes) or it is `404`.
+**The blob guard.** The function builds the blob's id itself, `<world>:blob:<key>:<part>`, from the checked key and part, so no key can spell `songbook:index` or `songbook:tune:<id>` (`index`, `tune:<id>` and anything with a `:` are refused with `400` before the database is reached). The document found must also say it is that blob part or it is `404`.
 
-**Up: the `tunes` table.** In `OTHER_CLIENTS`, accepted only in a world of kind `songs` (`ONLY_IN_KIND`): in any other world it is acked `{ table: "tunes", id, rev, result: "refused", reason: "table" }` and nothing is written. Opaque to the function inside the envelope rules (id, `row.id` equals `id`, world, rev, 64 KiB a row, 200 a batch, the token), exactly as `companion`. Stored in `bridge_up` as `{ _id: "songbook:tunes:<id>", world, table: "tunes", id, rev, deleted, row, at }`, newest rev wins; the Mac merges it. Never in `bridge_sheets`. FlowState never writes or reads it: its outbox and pre-send check go by `TRAVELS`, and a stray outbox row of `tunes` leaves unsent (`test/bridge/outbox.test.ts`).
+**What the Mac must write** (S6b), or the function does not serve it:
+
+- Every document carries its echo fields: the index `world` and `stamp`; a tune `world`, `id` (its `_id` is `<world>:tune:<id>`), a numeric `rev` and an object `row`; a blob part `world`, `key`, `part` (a number) and `data` as binary, with `bytes` its exact length if `bytes` is written at all. A document missing one is `404` (a blob or the index) or left out (a tune).
+- The index `stamp` matches `STAMP` (`[A-Za-z0-9._:-]{1,80}`).
+- A blob's `type` is stored bare, one of `SHEET_BLOB_TYPES` exactly: a type with parameters (`audio/mp4; codecs=...`) falls back to plain bytes.
+- The index stays under 4 MiB as JSON.
+
+**What the phone app must do** (S7):
+
+- Leave `stamp` out on its first `op=sheets` call (an empty `stamp=` is taken the same way), and send back exactly the stamp it was given after.
+- Remove duplicate ids itself before `op=sheetTunes`, send at most 50, ask again for `more`, and never ask again for `tooBig`.
+- Read a blob part as bytes and take its type from the index's `blobs` entry if the answer says `application/octet-stream`.
+
+**Up: the `tunes` table.** In `OTHER_CLIENTS`, accepted only in a world of kind `songs` (`ONLY_IN_KIND`): in any other world it is acked `{ table: "tunes", id, rev, result: "refused", reason: "table" }` and nothing is written. Opaque to the function inside the envelope rules (id, `row.id` equals `id`, world, rev, 64 KiB a row, 200 a batch, the token), exactly as `companion`. Stored in `bridge_up` as `{ _id: "songbook:tunes:<id>", world, table: "tunes", id, rev, deleted, row, at }`, newest rev wins; the Mac merges it. Never in `bridge_sheets`.
+
+- The `rev` of a `tunes` envelope is the phone's epoch milliseconds of that change, always growing for an id (the phone sends `max(now, last rev + 1)`), so a later change always wins in `bridge_up`.
+- A `deleted` envelope on `tunes` is accepted by the function (the envelope rules allow one on every table), but the phone never sends one: trash travels as `trashedAt` in the row, and the Mac reads a tune's end only from there.
+- FlowState never writes or reads it: its outbox and pre-send check go by `TRAVELS`, and a stray outbox row of `tunes` leaves unsent (`test/bridge/outbox.test.ts`).
 
 Tests: `test/bridge/sheets.test.ts` (criteria `LS-S6a-1` to `LS-S6a-7`), against the fake driver.
 
@@ -187,5 +204,5 @@ To check it once made (nothing here has been checked): with the function's strin
 ## Not verified
 
 - The custom role above, and that Atlas accepts it as written; that the desktop apps' own users have been given `flowstate_bridge`.
-- A real MongoDB: every test runs against `test/bridge/fake-mongo.ts`. For Sheets: the `{ _id: { $in } }` find, and a blob's `data` coming back from the real driver as a BSON `Binary` (read by its `buffer` and `position`; the test uses the driver's own `Binary` class, cloned by the fake). The duplicate key code (11000) on a guarded insert, the `$lt` guarded update and the driver's bundling on Netlify (`external_node_modules = ["mongodb"]`) are as documented, not run.
+- A real MongoDB: every test runs against `test/bridge/fake-mongo.ts`. For Sheets: the `{ _id: { $in } }` find, and a blob's `data` coming back from the real driver as a BSON `Binary` (read by its `buffer` and `position`; the fake keeps the driver's own `Binary` instances as they are). The duplicate key code (11000) on a guarded insert, the `$lt` guarded update and the driver's bundling on Netlify (`external_node_modules = ["mongodb"]`) are as documented, not run.
 - The phone: a keepalive send as iOS hides the installed app (W0), and the function's request limit for clips.

@@ -76,10 +76,13 @@ export const SHEET_PART_MAX_BYTES = 1024 * 1024;
 /** Parts of one blob, numbered 0 to SHEET_PARTS_MAX - 1: a backing track is at most 40 MiB (the Mac never sends one
  *  bigger), so 40 parts of 1 MiB. A page is one part, part 0. */
 export const SHEET_PARTS_MAX = 40;
-/** A blob key: `page.<sheetId>.<n>` (n the page, a whole number up to 9999) or `backing.<tuneId>.<16 hex>` (the first
+/** A blob key: `page.<sheetId>.<n>` (n the PDF page, from 1 to 9999) or `backing.<tuneId>.<16 hex>` (the first
  *  16 of the track file's sha-256). Ids are the Mac's ULIDs or the phone's UUIDs, so no `.` or `:` inside them. Every
  *  key matches ROW_ID too. */
-export const SHEET_BLOB_KEY = /^(?:page\.[A-Za-z0-9_-]{1,64}\.(?:0|[1-9][0-9]{0,3})|backing\.[A-Za-z0-9_-]{1,64}\.[0-9a-f]{16})$/;
+export const SHEET_BLOB_KEY = /^(?:page\.[A-Za-z0-9_-]{1,64}\.[1-9][0-9]{0,3}|backing\.[A-Za-z0-9_-]{1,64}\.[0-9a-f]{16})$/;
+/** The only types op=sheetBlob serves as stored, exactly (bare, no parameters); any other is served as
+ *  application/octet-stream. */
+export const SHEET_BLOB_TYPES = ['image/png', 'audio/mp4', 'audio/aac', 'audio/mpeg', 'audio/wav', 'audio/aiff'] as const;
 /** A part number as it travels in the query: decimal, no sign, no leading zero. */
 export const SHEET_PART = /^(?:0|[1-9][0-9]?)$/;
 /** The three kinds of document in bridge_sheets, by `_id` (the world first, so no world reads another's). */
@@ -101,9 +104,10 @@ export type SheetIndex = {
 /** `op=sheets`: "unchanged" when the phone's stamp is the index's; else the index document's fields (never its `_id`). */
 export type SheetsReply = { world: string; stamp: string; unchanged: true } | SheetIndex;
 /** `op=sheetTunes`: the tunes found, in the order asked; `more` (only when some did not fit under
- *  SHEET_TUNES_REPLY_MAX_BYTES) the ids still to ask for, in order. An unknown id is in neither. */
+ *  SHEET_TUNES_REPLY_MAX_BYTES) the ids still to ask for, in order; `tooBig` (only when not empty) the ids whose tune
+ *  alone is too big for any answer, never to be asked for again. An unknown id is in none of them. */
 export type SheetTune = { id: string; rev: number; row: Record<string, unknown> };
-export type SheetTunesReply = { tunes: SheetTune[]; more?: string[] };
+export type SheetTunesReply = { tunes: SheetTune[]; more?: string[]; tooBig?: string[] };
 
 export type WorldRow = { id: string; name: string; kind: WorldKind };
 

@@ -11,8 +11,8 @@
 // The protocol is src/bridge/protocol.ts, shared with the phone.
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
-  BODY_MAX_BYTES, BATCH_MAX, BRIDGE_DB, CLIP_MAX_BYTES, COLLECTIONS, PREFIX, ROW_ID, SHEET_BLOB_KEY, SHEET_PART,
-  SHEET_PARTS_MAX, SHEET_TUNES_MAX, SHEET_TUNES_REPLY_MAX_BYTES, STAMP, UP_TABLES, WORLD_ID, envelopeProblem, sheetIds,
+  BODY_MAX_BYTES, BATCH_MAX, BRIDGE_DB, CLIP_MAX_BYTES, COLLECTIONS, PREFIX, ROW_ID, SHEET_BLOB_KEY, SHEET_BLOB_TYPES,
+  SHEET_PART, SHEET_PARTS_MAX, SHEET_TUNES_MAX, SHEET_TUNES_REPLY_MAX_BYTES, STAMP, UP_TABLES, WORLD_ID, envelopeProblem, sheetIds,
   type Ack, type AckResult, type CollectionName, type Envelope, type SheetTune, type WorldKind, type WorldRow,
 } from '../../src/bridge/protocol.ts';
 
@@ -182,15 +182,19 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
 
   if (req.method === 'GET' && op === 'sheets') {
     const world = url.searchParams.get('world') ?? '';
-    const stamp = url.searchParams.get('stamp');
+    // absent or empty: no stamp yet (the phone's first call)
+    const stamp = url.searchParams.get('stamp') || null;
     if (!WORLD_ID.test(world) || (stamp !== null && !STAMP.test(stamp))) return json(400, { error: 'world or stamp' });
     const client = await deps.client();
     if (!(await sheetsWorld(client, world))) return json(404, { error: 'no world' });
     const row = await sheetsRead(client).findOne({ _id: sheetIds.index(world) });
-    if (!row || row.world !== world || typeof row.stamp !== 'string') return json(404, { error: 'no sheets' });
+    // a stamp the phone could not send back is no index
+    if (!row || row.world !== world || typeof row.stamp !== 'string' || !STAMP.test(row.stamp)) return json(404, { error: 'no sheets' });
     if (stamp === row.stamp) return json(200, { world, stamp: row.stamp, unchanged: true });
     const { _id, ...fields } = row;
-    return json(200, { ...fields, world, stamp: row.stamp });
+    const text = JSON.stringify({ ...fields, world, stamp: row.stamp });
+    if (utf8(text) > SHEET_TUNES_REPLY_MAX_BYTES) return json(500, { error: 'index too large' });
+    return new Response(text, { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
   }
 
   if (req.method === 'GET' && op === 'sheetTunes') {
@@ -206,23 +210,25 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
       if (typeof d.rev !== 'number' || !isObj(d.row)) continue;
       found.set(d.id, { id: d.id, rev: d.rev, row: d.row });
     }
-    // In the order asked, until the next would take the answer over the limit; the rest are named in `more`. A
-    // reserve keeps room for `more` itself (at most 50 ids of 120 characters). One tune too big for any answer is
-    // left out, as an unknown id is, so the phone never asks for it forever.
+    // In the order asked, until the next would take the answer over the limit; the rest are named in `more`. One
+    // tune too big for any answer is named in `tooBig`, so the phone never asks for it again. A reserve keeps room
+    // for those two lists (together at most 50 ids of 120 characters).
     const budget = SHEET_TUNES_REPLY_MAX_BYTES - 8 * 1024;
+    const empty = utf8('{"tunes":[]}');
     const tunes: SheetTune[] = [];
     const more: string[] = [];
-    let size = utf8('{"tunes":[]}');
+    const tooBig: string[] = [];
+    let size = empty;
     for (const id of ids) {
       const t = found.get(id);
       if (!t) continue;
       const n = utf8(JSON.stringify(t)) + (tunes.length ? 1 : 0);
-      if (utf8('{"tunes":[]}') + n > budget) continue;
+      if (empty + n > budget) { tooBig.push(id); continue; }
       if (more.length || size + n > budget) { more.push(id); continue; }
       tunes.push(t);
       size += n;
     }
-    return json(200, more.length ? { tunes, more } : { tunes });
+    return json(200, { tunes, ...(more.length ? { more } : {}), ...(tooBig.length ? { tooBig } : {}) });
   }
 
   if (req.method === 'GET' && op === 'sheetBlob') {
@@ -237,11 +243,16 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
     // The id is built here from the checked key and part, under the world's `blob:` prefix: it cannot name the index
     // or a tune. The document must also say it is this blob part, or it is not served.
     const d = await sheetsRead(client).findOne({ _id: sheetIds.blob(world, key, part) });
+    // An empty part, or one whose stored `bytes` (when present) is not its real length, is not served either.
     const data = d && d.world === world && d.key === key && d.part === part ? bytesOfData(d.data) : null;
-    if (!data) return json(404, { error: 'no part' });
-    const type = typeof d!.type === 'string' && /^(?:image|audio)\/[\w.+-]+$/.test(d!.type) ? d!.type : 'application/octet-stream';
+    if (!data || data.byteLength === 0 || (d!.bytes !== undefined && d!.bytes !== data.byteLength)) return json(404, { error: 'no part' });
+    const type = (SHEET_BLOB_TYPES as readonly unknown[]).includes(d!.type) ? d!.type as string : 'application/octet-stream';
     return new Response(new Uint8Array(data), {
-      status: 200, headers: { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+      status: 200,
+      headers: {
+        'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox", 'content-disposition': 'attachment',
+      },
     });
   }
 

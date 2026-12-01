@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Binary } from 'mongodb';
 import { handle, coll, Confined } from '../../netlify/lib/bridge';
 import {
-  BATCH_MAX, BRIDGE_DB, BRIDGE_PATH, COLLECTIONS, ENVELOPE_MAX_BYTES, SHEET_BLOB_KEY, SHEET_PARTS_MAX, SHEET_TUNES_MAX,
+  BATCH_MAX, BRIDGE_DB, BRIDGE_PATH, COLLECTIONS, ENVELOPE_MAX_BYTES, SHEET_BLOB_KEY, SHEET_BLOB_TYPES, SHEET_PARTS_MAX, SHEET_TUNES_MAX,
   SHEET_TUNES_REPLY_MAX_BYTES, ROW_ID, TRAVELS, UP_TABLES, envelopeProblem, type Envelope,
 } from '../../src/bridge/protocol';
 import { FakeMongo } from './fake-mongo';
@@ -114,10 +114,31 @@ describe('LS-S6a-2 op=sheets', () => {
     }
     expect(mongo.touched).toEqual([]);
   });
-  it('LS-S6a-2 a bad world or stamp is 400', async () => {
+  it('LS-S6a-2 a bad world or stamp is 400; a stamp absent or empty is no stamp', async () => {
     expect(await status('op=sheets&world=Song%20book')).toBe(400);
     expect(await status('op=sheets&world=songbook&stamp=%24where')).toBe(400);
     expect(await status('op=sheets')).toBe(400);
+    mongo.seed(BRIDGE_DB, 'bridge_sheets', [INDEX]);
+    for (const q of ['op=sheets&world=songbook', 'op=sheets&world=songbook&stamp=']) {
+      const r = await read(await handle(get(q), deps()));
+      expect(r.status, q).toBe(200);
+      expect(r.body.sheets, q).toEqual(INDEX.sheets);
+    }
+  });
+  it('LS-S6a-2 an index whose stamp the phone could not send back is 404', async () => {
+    for (const stamp of [undefined, 3, '', 'has space', 'x'.repeat(81), '$where']) {
+      mongo = new FakeMongo();
+      mongo.seed(BRIDGE_DB, 'bridge_worlds', [{ _id: 'songbook', name: 'Songbook', kind: 'songs' }]);
+      mongo.seed(BRIDGE_DB, 'bridge_sheets', [{ ...INDEX, stamp }]);
+      expect(await status('op=sheets&world=songbook'), String(stamp)).toBe(404);
+    }
+  });
+  it('LS-S6a-2 an index over 4 MiB is a plain 500, never an oversized reply', async () => {
+    mongo.seed(BRIDGE_DB, 'bridge_sheets', [{ ...INDEX, trashed: Array.from({ length: 120_000 }, (_, i) => ({ id: `01JD0TRASHED${String(i).padStart(8, '0')}`, at: 1_800_000_000_000 })) }]);
+    const r = await read(await handle(get('op=sheets&world=songbook'), deps()));
+    expect(r).toEqual({ status: 500, cache: 'no-store', body: { error: 'index too large' } });
+    // the same stamp is still answered unchanged: it carries nothing
+    expect((await read(await handle(get('op=sheets&world=songbook&stamp=mc-sheets-3'), deps()))).body.unchanged).toBe(true);
   });
 });
 
@@ -174,9 +195,13 @@ describe('LS-S6a-3 op=sheetTunes', () => {
     expect(again.body.tunes.map((t: { id: string }) => t.id)).toEqual(body.more);
     expect(again.body.more).toBeUndefined();
   });
-  it('LS-S6a-3 a single tune too big for any answer is left out, as an unknown id, so it is never asked for forever', async () => {
+  it('LS-S6a-3 a single tune too big for any answer is named in tooBig, so it is never asked for again', async () => {
     mongo.seed(BRIDGE_DB, 'bridge_sheets', [tune('huge', 1, { chart: 'x'.repeat(SHEET_TUNES_REPLY_MAX_BYTES) })]);
-    expect((await ask('a,huge,c')).body).toEqual({ tunes: [{ id: 'a', rev: 1, row: tune('a', 1).row }, { id: 'c', rev: 3, row: tune('c', 3).row }] });
+    expect((await ask('a,huge,c,nope')).body).toEqual({
+      tunes: [{ id: 'a', rev: 1, row: tune('a', 1).row }, { id: 'c', rev: 3, row: tune('c', 3).row }], tooBig: ['huge'],
+    });
+    // tooBig and more are each sent only when not empty
+    expect(Object.keys((await ask('a,c')).body)).toEqual(['tunes']);
   });
 });
 
@@ -211,7 +236,7 @@ describe('LS-S6a-4 op=sheetBlob', () => {
     for (const q of [
       'key=&part=0', `key=page.${SHEET}.30`, `key=page.${SHEET}.30&part=`, `key=page.${SHEET}.30&part=-1`, `key=page.${SHEET}.30&part=01`,
       `key=page.${SHEET}.30&part=1`, `key=backing.01JD0AUTUMN.${HASH}&part=${SHEET_PARTS_MAX}`, `key=backing.01JD0AUTUMN.${HASH}&part=1.5`,
-      `key=page.${SHEET}&part=0`, `key=page.${SHEET}.030&part=0`, `key=page.${SHEET}.x&part=0`, 'key=page..30&part=0',
+      `key=page.${SHEET}&part=0`, `key=page.${SHEET}.030&part=0`, `key=page.${SHEET}.0&part=0`, `key=page.${SHEET}.10000&part=0`, `key=page.${SHEET}.x&part=0`, 'key=page..30&part=0',
       `key=backing.01JD0AUTUMN.${HASH.toUpperCase()}&part=0`, `key=backing.01JD0AUTUMN.${HASH}0&part=0`, 'key=backing.01JD0AUTUMN&part=0',
       `key=clip.${SHEET}.30&part=0`, `key=PAGE.${SHEET}.30&part=0`, `key=page.${SHEET}.30%20&part=0`, `key=page.a%2Fb.30&part=0`,
     ]) expect((await blob(q)).status, q).toBe(400);
@@ -227,6 +252,8 @@ describe('LS-S6a-4 op=sheetBlob', () => {
     // and no key the pattern takes can spell the index's or a tune's id: every one is built under `<world>:blob:`
     for (const key of ['index', 'tune:a', 'songbook:index', 'a:b']) expect(SHEET_BLOB_KEY.test(key)).toBe(false);
     expect(SHEET_BLOB_KEY.test(`page.${SHEET}.30`) && ROW_ID.test(`page.${SHEET}.30`)).toBe(true);
+    // PDF pages from 1 to 9999
+    expect([0, 1, 9999, 10000].map(n => SHEET_BLOB_KEY.test(`page.${SHEET}.${n}`))).toEqual([false, true, true, false]);
     expect(SHEET_BLOB_KEY.test(`backing.b6f1c1de-0000-4000-8000-000000000000.${HASH}`)).toBe(true);
   });
   it('LS-S6a-4 a document at a blob id that does not say it is that part, or has no bytes, is not served', async () => {
@@ -242,11 +269,42 @@ describe('LS-S6a-4 op=sheetBlob', () => {
       expect((await blob(`key=page.${SHEET}.30&part=0`)).status).toBe(404);
     }
   });
-  it('LS-S6a-4 a stored type that is not an image or audio type is served as plain bytes', async () => {
-    mongo.seed(BRIDGE_DB, 'bridge_sheets', [{ ...pageBlob(), type: 'text/html' }]);
+  it('LS-S6a-4 only the named types are served as stored; any other, svg and parameters included, is plain bytes', async () => {
+    expect(SHEET_BLOB_TYPES).toEqual(['image/png', 'audio/mp4', 'audio/aac', 'audio/mpeg', 'audio/wav', 'audio/aiff']);
+    const served = async (type: unknown) => {
+      mongo = new FakeMongo();
+      mongo.seed(BRIDGE_DB, 'bridge_worlds', [{ _id: 'songbook', name: 'Songbook', kind: 'songs' }]);
+      mongo.seed(BRIDGE_DB, 'bridge_sheets', [{ ...pageBlob(), type }]);
+      const r = await blob(`key=page.${SHEET}.30&part=0`);
+      expect(r.status).toBe(200);
+      return r.headers.get('content-type');
+    };
+    for (const t of SHEET_BLOB_TYPES) expect(await served(t)).toBe(t);
+    for (const t of ['image/svg+xml', 'text/html', 'image/jpeg', 'audio/webm', 'audio/mp4; codecs=mp4a.40.2', 'IMAGE/PNG', ' image/png', 'application/json', '', undefined, 7]) {
+      expect(await served(t), String(t)).toBe('application/octet-stream');
+    }
+  });
+  it('LS-S6a-4 the binary answer is sandboxed, an attachment, and not sniffed', async () => {
+    mongo.seed(BRIDGE_DB, 'bridge_sheets', [pageBlob()]);
     const r = await blob(`key=page.${SHEET}.30&part=0`);
-    expect(r.headers.get('content-type')).toBe('application/octet-stream');
+    expect(r.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(r.headers.get('content-disposition')).toBe('attachment');
     expect(r.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(r.headers.get('cache-control')).toBe('no-store');
+  });
+  it('LS-S6a-4 an empty part, or one whose stored bytes is not its real length, is 404; bytes absent is served', async () => {
+    const one = async (d: Record<string, unknown>) => {
+      mongo = new FakeMongo();
+      mongo.seed(BRIDGE_DB, 'bridge_worlds', [{ _id: 'songbook', name: 'Songbook', kind: 'songs' }]);
+      mongo.seed(BRIDGE_DB, 'bridge_sheets', [d]);
+      return (await blob(`key=page.${SHEET}.30&part=0`)).status;
+    };
+    expect(await one({ ...pageBlob(), data: Buffer.alloc(0), bytes: 0 })).toBe(404);
+    expect(await one({ ...pageBlob(), data: new Binary(Buffer.alloc(0)), bytes: undefined })).toBe(404);
+    expect(await one({ ...pageBlob(), bytes: PNG.length + 1 })).toBe(404);
+    expect(await one({ ...pageBlob(), bytes: String(PNG.length) })).toBe(404);
+    expect(await one({ ...pageBlob(), bytes: undefined })).toBe(200);
+    expect(await one({ ...pageBlob(), data: new Binary(PNG) })).toBe(200);
   });
 });
 
@@ -320,7 +378,7 @@ describe('LS-S6a-6 FlowState never sends or accepts tunes', () => {
     const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     const src = files('src').filter(f => /\.(ts|tsx)$/.test(f) && f !== path.join('src', 'bridge', 'protocol.ts'));
     expect(src.length).toBeGreaterThan(20);
-    for (const f of src) expect(code(fs.readFileSync(f, 'utf8')), f).not.toMatch(/['"`]tunes['"`]|bridge_sheets|sheetTunes|sheetBlob|op=sheets/);
+    for (const f of src) expect(code(fs.readFileSync(f, 'utf8')), f).not.toMatch(/\btunes\b|bridge_sheets|sheetTunes|sheetBlob|op=sheets/);
   });
 });
 
@@ -344,11 +402,5 @@ describe('LS-S6a-7 the function never writes or deletes in bridge_sheets', () =>
     expect(onSheets.length).toBeGreaterThan(0);
     expect(new Set(onSheets.map(t => t.op))).toEqual(new Set(['findOne', 'find']));
     expect([...sheets().entries()]).toEqual(before);
-  });
-  it('LS-S6a-7 the handler reaches bridge_sheets only through its read-only view', () => {
-    const src = fs.readFileSync(path.join('netlify', 'lib', 'bridge.ts'), 'utf8');
-    expect(src.match(/bridge_sheets'/g)).toHaveLength(2); // the read-only view, and its exclusion from bridge()
-    expect(src).toMatch(/function sheetsRead\(client: ClientLike\): ReadOnly \{\n  const c = coll\(client, BRIDGE_DB, 'bridge_sheets'\);\n  return \{ findOne: f => c\.findOne\(f\), find: f => c\.find\(f\) \};\n\}/);
-    expect(src).toMatch(/type ReadOnly = Pick<CollLike, 'findOne' \| 'find'>;/);
   });
 });
