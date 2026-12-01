@@ -160,6 +160,19 @@ Music Companion's Sheets (whole books, their tunes, later their backing tracks) 
 
 Tests: `test/bridge/sheets.test.ts` (criteria `LS-S6a-1` to `LS-S6a-7`), against the fake driver.
 
+### Backing tracks and later additions (Music Companion S6c, 2026-11-30)
+
+Nothing in the function changed for these; they are what the Mac and the phone app now put in the documents above.
+
+- **The index** also carries `sheetsTrashed`, `unnamed` and `tracksWritten`. `blobs` names page blobs, then backing tracks whose every part is there. `unnamed` and `tracksWritten` are the Mac's own bookkeeping; the function answers them with the rest and the phone ignores them.
+- **A tune document** is `{ world, id, rev, row, sum }`: `sum` is the Mac's own hash of the row (the function answers `{ id, rev, row }` and never `sum`). The `rev` may run ahead of the Mac's tune rev: the Mac raises it when the row it would write changes without the tune's rev moving.
+- **A track's parts** are `songbook:blob:backing.<tuneId>.<16 hex>:<part>`, written in order from 0, each at most 1 MiB, `type` one of `audio/mp4`, `audio/aac`, `audio/mpeg`, `audio/wav`, bare. The Mac never sends a track over 40 MiB and keeps at most 100 MiB of track parts in the collection at once, oldest attach first; a track waiting on that is named in the index's `skipped` under its key. The index names a track in `blobs` only once every part is there.
+- **Tracks do not stay.** Once the phone's `tunes` row lists the key in `have`, the Mac drops it from `blobs` and removes its parts ten minutes later. The Mac removes only the track parts whose key its own `tracksWritten` names; any other document under `backing.` is left alone.
+- **The `tunes` row** (opaque here) carries the track Mac to phone (`backing`, `backingAt` and the times `backingBpmAt`, `backingCountInBarsAt`, `backingNudgeMsAt`, `backingChorusesAt`), and phone to Mac `have`: every backing track key the phone holds the file of, for that tune, sent with every row (at most 50). A row whose `have` lacks a key the phone had makes the Mac send that track again. The Mac reads only the key and four fields of a row's `backing` (tempo, count-in, nudge, choruses), so a phone row can never attach, replace or remove a track. A phone never sends `backing.held`.
+- **The phone app** takes a track's parts by key and part from 0 to `parts - 1` (from the index's `blobs` entry), puts them together, checks the length against `bytes`, then lists the key in `have` on the tune's next row, and keeps listing it on every row. A tune whose row says `backing.held` (`size` or `type`) keeps its track on the Mac; one whose key is in `skipped` is waiting.
+
+The shapes are Music Companion's `docs/briefs/S6.md`.
+
 ## Setting it up (not run; Tommy's to do on the site and in Atlas)
 
 1. On the site, for functions only: `BRIDGE_MONGODB_URI` and `BRIDGE_TOKEN` (`openssl rand -hex 32`).
