@@ -322,4 +322,16 @@ describe('FlowState never sends another client\'s table (review of #116, finding
     expect(f.calls).toHaveLength(0);
     expect(await sdb.outbox.count()).toBe(0);
   });
+  it('LS-S6a-6 a stray outbox row of Music Companion\'s tunes table leaves unsent too', async () => {
+    const { worldDB: w } = await import('./helpers');
+    const { db: sdb, h: sh } = await w('songbook');
+    await sdb.outbox.add({ table: 'tunes' as never, id: '01JD0AUTUMN', rev: 7, at: 7 });
+    const b = (await readBatch(sh, 'songbook'))!;
+    expect(b.envelopes).toEqual([]);
+    expect(b.drops).toHaveLength(1);
+    const f = fakeBridge();
+    await drain(sh, 'songbook', 'tok', f.fetcher);
+    expect(f.calls).toHaveLength(0);
+    expect(await sdb.outbox.count()).toBe(0);
+  });
 });

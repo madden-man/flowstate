@@ -238,10 +238,10 @@ describe('the companion table (Music Companion\'s phone app, a second phone clie
   } as Envelope);
   const up = async (envelopes: unknown[], world = 'songbook') => read(await handle(post('op=up', { world, envelopes }), deps()));
 
-  it('the allow-list gains exactly companion; FlowState\'s own TRAVELS do not', () => {
+  it('the allow-list gains exactly companion (and, with S6a, tunes and bridge_sheets); FlowState\'s own TRAVELS do not', () => {
     expect(TRAVELS).toEqual(['pages', 'messages', 'inquiries', 'songs', 'takes']);
-    expect(UP_TABLES).toEqual([...TRAVELS, 'companion']);
-    expect(COLLECTIONS).toEqual(['bridge_worlds', 'bridge_down', 'bridge_up', 'bridge_clips']);
+    expect(UP_TABLES).toEqual([...TRAVELS, 'companion', 'tunes']);
+    expect(COLLECTIONS).toEqual(['bridge_worlds', 'bridge_down', 'bridge_up', 'bridge_clips', 'bridge_sheets']);
   });
   it('a companion row is stored opaque in bridge_up, beside (never over) a FlowState song of the same id', async () => {
     const song = env({ world: 'songbook', table: 'songs', id: 'mac-tide', rev: 1_800_000_000_200, row: { id: 'mac-tide', title: 'Low tide', lyric: 'typed in FlowState' } });
