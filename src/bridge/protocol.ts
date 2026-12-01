@@ -9,17 +9,21 @@
 //   GET  ?op=pocket&world=<id>&stamp=<s>   PocketReply                   "unchanged" when the stamp matches
 //   POST ?op=up      body UpBatch           { acks: Ack[] }               one ack an envelope, in the order sent
 //   POST ?op=clip&world=<id>&take=<id>&rev=<n>   body audio bytes         { take, result }   (W6 sends these)
+//   GET  ?op=sheets&world=<id>&stamp=<s>   SheetsReply                   Music Companion's Sheets index (S6a)
+//   GET  ?op=sheetTunes&world=<id>&ids=<a,b,...>   SheetTunesReply      tunes asked for, in order
+//   GET  ?op=sheetBlob&world=<id>&key=<k>&part=<n> the part's bytes        a page image or a backing track's part
 //
 // Every answer carries `cache-control: no-store`. Everything the function reads or writes is in one database, BRIDGE_DB.
 
 export const BRIDGE_PATH = '/.netlify/functions/bridge';
 
-/** The one database the function may touch (Tommy, 2026-11-25: one shared database), its one prefix and its four
+/** The one database the function may touch (Tommy, 2026-11-25: one shared database), its one prefix and its five
  *  collections. Novel Companion and Music Companion each read it and write their own registry rows and pockets there;
- *  neither app's own database is reachable through the function. */
+ *  neither app's own database is reachable through the function. The fifth, `bridge_sheets` (S6a), is written by Music
+ *  Companion's Mac alone and only ever read by the function. */
 export const BRIDGE_DB = 'flowstate_bridge';
 export const PREFIX = 'bridge_';
-export const COLLECTIONS = ['bridge_worlds', 'bridge_down', 'bridge_up', 'bridge_clips'] as const;
+export const COLLECTIONS = ['bridge_worlds', 'bridge_down', 'bridge_up', 'bridge_clips', 'bridge_sheets'] as const;
 export type CollectionName = typeof COLLECTIONS[number];
 
 /** A world's kind: a novel's bible (Novel Companion writes its row and pocket) or Songbook (Music Companion's). It no
@@ -33,14 +37,15 @@ export type TravelTable = typeof TRAVELS[number];
 
 /** Tables another phone client writes up and FlowState never does: `companion`, a whole song from Music Companion's
  *  phone app, in world `songbook`, read by the Mac from bridge_up (docs/BRIDGE.md). Its own table, not `songs`, because
- *  bridge_up keeps one envelope per world, table and id, so a FlowState edit would overwrite the fuller row. The function
- *  accepts these; FlowState's outbox and down never touch them (they go by TRAVELS). */
-export const OTHER_CLIENTS = ['companion'] as const;
+ *  bridge_up keeps one envelope per world, table and id, so a FlowState edit would overwrite the fuller row. `tunes`, a
+ *  Sheets tune from the same phone app (S6a), opaque the same way. The function accepts these; FlowState's outbox and
+ *  down never touch them (they go by TRAVELS). */
+export const OTHER_CLIENTS = ['companion', 'tunes'] as const;
 /** Every table the function accepts in an up envelope. */
 export const UP_TABLES = [...TRAVELS, ...OTHER_CLIENTS] as const;
 export type UpTable = typeof UP_TABLES[number];
-/** A table accepted only in a world of one kind: `companion` only in a `songs` world (Songbook). */
-export const ONLY_IN_KIND: Partial<Record<UpTable, WorldKind>> = { companion: 'songs' };
+/** A table accepted only in a world of one kind: `companion` and `tunes` only in a `songs` world (Songbook). */
+export const ONLY_IN_KIND: Partial<Record<UpTable, WorldKind>> = { companion: 'songs', tunes: 'songs' };
 
 export const WORLD_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const ROW_ID = /^[A-Za-z0-9._:-]{1,120}$/;
@@ -59,6 +64,46 @@ export const KEEPALIVE_MAX_BYTES = 60 * 1024;
 /** A clip's audio. Netlify buffers at most 6 MB a request and a binary body is base64 encoded on the way in, so about
  *  4.5 MB of audio; this leaves room. Three minutes of a phone hum is W0's to measure. */
 export const CLIP_MAX_BYTES = 4 * 1024 * 1024;
+
+// ---- Sheets (S6a; docs/BRIDGE.md "Sheets (Music Companion)"): read from bridge_sheets, written only by the Mac ----
+
+/** Tune ids in one `op=sheetTunes` request. */
+export const SHEET_TUNES_MAX = 50;
+/** One `op=sheetTunes` answer, as JSON, stays under this; tunes that would not fit are named in `more`. */
+export const SHEET_TUNES_REPLY_MAX_BYTES = 4 * 1024 * 1024;
+/** One blob part's bytes, as the Mac writes them. */
+export const SHEET_PART_MAX_BYTES = 1024 * 1024;
+/** Parts of one blob, numbered 0 to SHEET_PARTS_MAX - 1: a backing track is at most 40 MiB (the Mac never sends one
+ *  bigger), so 40 parts of 1 MiB. A page is one part, part 0. */
+export const SHEET_PARTS_MAX = 40;
+/** A blob key: `page.<sheetId>.<n>` (n the page, a whole number up to 9999) or `backing.<tuneId>.<16 hex>` (the first
+ *  16 of the track file's sha-256). Ids are the Mac's ULIDs or the phone's UUIDs, so no `.` or `:` inside them. Every
+ *  key matches ROW_ID too. */
+export const SHEET_BLOB_KEY = /^(?:page\.[A-Za-z0-9_-]{1,64}\.(?:0|[1-9][0-9]{0,3})|backing\.[A-Za-z0-9_-]{1,64}\.[0-9a-f]{16})$/;
+/** A part number as it travels in the query: decimal, no sign, no leading zero. */
+export const SHEET_PART = /^(?:0|[1-9][0-9]?)$/;
+/** The three kinds of document in bridge_sheets, by `_id` (the world first, so no world reads another's). */
+export const sheetIds = {
+  index: (world: string) => `${world}:index`,
+  tune: (world: string, id: string) => `${world}:tune:${id}`,
+  blob: (world: string, key: string, part: number) => `${world}:blob:${key}:${part}`,
+};
+
+export type SheetIndex = {
+  world: string; stamp: string;
+  sheets: { id: string; name: string; pages: number; hash: string; pageOffset?: number }[];
+  tunes: { id: string; rev: number }[];
+  trashed: { id: string; at: number }[];
+  blobs: { key: string; parts: number; bytes: number; type: string }[];
+  refused?: { id: string; reason: string }[];
+  skipped?: unknown[];
+};
+/** `op=sheets`: "unchanged" when the phone's stamp is the index's; else the index document's fields (never its `_id`). */
+export type SheetsReply = { world: string; stamp: string; unchanged: true } | SheetIndex;
+/** `op=sheetTunes`: the tunes found, in the order asked; `more` (only when some did not fit under
+ *  SHEET_TUNES_REPLY_MAX_BYTES) the ids still to ask for, in order. An unknown id is in neither. */
+export type SheetTune = { id: string; rev: number; row: Record<string, unknown> };
+export type SheetTunesReply = { tunes: SheetTune[]; more?: string[] };
 
 export type WorldRow = { id: string; name: string; kind: WorldKind };
 

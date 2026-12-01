@@ -76,7 +76,7 @@ describe('the companion table is not FlowState\'s by name (the send path is pinn
   it('TRAVELS does not hold it, and no code in src but the protocol spells it', async () => {
     const { TRAVELS, UP_TABLES } = await import('../../src/bridge/protocol');
     expect((TRAVELS as readonly string[]).includes('companion')).toBe(false);
-    expect(UP_TABLES.filter(t => !(TRAVELS as readonly string[]).includes(t))).toEqual(['companion']);
+    expect(UP_TABLES.filter(t => !(TRAVELS as readonly string[]).includes(t))).toEqual(['companion', 'tunes']);
     const src = files('src').filter(f => /\.(ts|tsx)$/.test(f) && f !== path.join('src', 'bridge', 'protocol.ts'));
     expect(src.length).toBeGreaterThan(20);
     for (const f of src) expect(code(fs.readFileSync(f, 'utf8')), f).not.toMatch(/companion|OTHER_CLIENTS|UP_TABLES/i);

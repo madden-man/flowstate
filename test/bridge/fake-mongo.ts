@@ -1,6 +1,7 @@
 // An in-memory stand-in for the few MongoDB driver calls the bridge makes (netlify/lib/bridge.ts CollLike). It
 // remembers every database and collection it was asked for, so a test can assert the function stayed inside the one
-// database (flowstate_bridge) and its four `bridge_` collections. Filters understood: {}, { _id }, { _id, rev: { $lt } }. No real connection.
+// database (flowstate_bridge) and its five `bridge_` collections. Filters understood: {}, { _id }, { _id, rev: { $lt } },
+// { _id: { $in } }. No real connection.
 import type { ClientLike, CollLike } from '../../netlify/lib/bridge';
 
 type Doc = Record<string, unknown>;
@@ -23,6 +24,7 @@ export class FakeMongo implements ClientLike {
         const rows = () => this.rows(name, coll);
         const match = (d: Doc, f: Doc) => Object.entries(f).every(([k, v]) => {
           if (v && typeof v === 'object' && '$lt' in (v as Doc)) return typeof d[k] === 'number' && (d[k] as number) < ((v as Doc).$lt as number);
+          if (v && typeof v === 'object' && '$in' in (v as Doc)) return ((v as Doc).$in as unknown[]).includes(d[k]);
           return d[k] === v;
         });
         return {

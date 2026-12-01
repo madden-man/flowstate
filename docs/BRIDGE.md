@@ -7,7 +7,7 @@ One Netlify function, `bridge`, on the FlowState site. The phone reaches it same
 
 ## What it may touch
 
-One database, `flowstate_bridge` (`BRIDGE_DB` in `src/bridge/protocol.ts`; Tommy, 2026-11-25: one shared database), and in it only these four collections:
+One database, `flowstate_bridge` (`BRIDGE_DB` in `src/bridge/protocol.ts`; Tommy, 2026-11-25: one shared database), and in it only these five collections:
 
 | Collection | Written by | The function | Read by |
 |---|---|---|---|
@@ -15,8 +15,9 @@ One database, `flowstate_bridge` (`BRIDGE_DB` in `src/bridge/protocol.ts`; Tommy
 | `bridge_down` | the desktop apps, each its own worlds' pockets | reads (a world's pocket) | the function |
 | `bridge_up` | the function | reads and writes (envelopes) | Novel Companion: its own worlds' `pages`, `messages`, `inquiries` and `songs` (a stub on each character a song names). Music Companion: `songs` and `takes` from every world, and `companion` (its phone app's songs). |
 | `bridge_clips` | the function | reads and writes (a take's audio, W6) | Music Companion, every clip, any world; it removes a clip once pulled |
+| `bridge_sheets` | Music Companion's Mac, with its own Atlas user (S6) | reads only, never writes or deletes (below) | Music Companion's phone app, through the function |
 
-`coll()` in the handler refuses any other database (Novel Companion's `novel_companion` and Music Companion's `music_companion` included: neither is reachable through the function) and any other collection name. A world is a `bridge_worlds` row with a kind it knows (`novel` or `songs`); its kind says which app writes its pocket and no longer picks a database. An unknown world is refused (`404`), and nothing is read or written for it. Every stored envelope carries its `world` and `table`, which is how each app finds its own: a song written in East Winds is one row in `bridge_up`, read by Music Companion whole and by Novel Companion for its stub.
+`coll()` in the handler refuses any other database (Novel Companion's `novel_companion` and Music Companion's `music_companion` included: neither is reachable through the function) and any other collection name. Each collection is listed by its whole name; no prefix, pattern or request parameter names one. A world is a `bridge_worlds` row with a kind it knows (`novel` or `songs`); its kind says which app writes its pocket and no longer picks a database. An unknown world is refused (`404`), and nothing is read or written for it. Every stored envelope carries its `world` and `table`, which is how each app finds its own: a song written in East Winds is one row in `bridge_up`, read by Music Companion whole and by Novel Companion for its stub.
 
 ## The protocol
 
@@ -28,8 +29,9 @@ Every request: `Authorization: Bearer <BRIDGE_TOKEN>`. A missing or wrong token,
 | `GET ?op=pocket&world=<id>&stamp=<s>` | `{ world, stamp, unchanged: true }` when the phone's stamp is the pocket's; else `{ world, stamp, pocket }`; `404` for no world or no pocket yet |
 | `POST ?op=up`, body `{ world, envelopes }` | `{ acks }`, one an envelope, in order |
 | `POST ?op=clip&world=<id>&take=<id>&rev=<n>`, body the audio, `content-type: audio/*` | `{ take, result }`; stored in `bridge_clips` as `{ _id: "<world>:<take>", world, take, rev, type, bytes, audio, at }` |
+| `GET ?op=sheets`, `?op=sheetTunes`, `?op=sheetBlob` | Music Companion's Sheets, read from `bridge_sheets`: "Sheets (Music Companion)" below |
 
-**Envelope:** `{ world, table, id, rev, deleted?, row? }`. `table` is one of `pages`, `messages`, `inquiries`, `songs`, `takes` (FlowState's, `TRAVELS`) or `companion` (Music Companion's phone app only, in a `songs` world, below; `UP_TABLES` is the function's list); `id` matches `[A-Za-z0-9._:-]{1,120}`; `rev` a positive whole number; `row.id` equals `id`; a delete carries no row. Stored in `bridge_up` as `{ _id: "<world>:<table>:<id>", world, table, id, rev, deleted, row, at }`.
+**Envelope:** `{ world, table, id, rev, deleted?, row? }`. `table` is one of `pages`, `messages`, `inquiries`, `songs`, `takes` (FlowState's, `TRAVELS`) or `companion` and `tunes` (Music Companion's phone app only, in a `songs` world, below; `UP_TABLES` is the function's list); `id` matches `[A-Za-z0-9._:-]{1,120}`; `rev` a positive whole number; `row.id` equals `id`; a delete carries no row. Stored in `bridge_up` as `{ _id: "<world>:<table>:<id>", world, table, id, rev, deleted, row, at }`.
 
 **Ack:** `{ table, id, rev, result, reason? }`. `stored`: written. `same`: that rev was already there (a resend after a lost answer); nothing rewritten. `older`: a newer rev is there; this one dropped. `refused`: a check failed (`reason` names it); nothing written. The first three let the phone clear its outbox entry; a refused one waits.
 
@@ -99,13 +101,47 @@ A second phone client, Music Companion on the phone (Music Companion's `docs/PLA
 
 **Why not `songs`.** `bridge_up` keeps one envelope per world, table and id, newest rev wins. Were the phone app to write `songs`, a FlowState edit to the same song would overwrite the phone app's fuller row (progressions, notes, time signature) before the Mac had read it, and with the Mac closed for a day that row would be gone. Under its own table both rows wait side by side and the Mac merges each as it arrives. Ids follow the rule above: the Mac's id for a song that came from the pocket, a UUID for one born on the phone, for life.
 
-Nothing else changed for it: `coll()`, its database and its four collections are untouched, and `companion` is a table inside `bridge_up`, never a collection.
+Nothing else changed for it: `coll()`, its database and its collections were untouched, and `companion` is a table inside `bridge_up`, never a collection.
 
 **One token for both clients.** The phone app holds the same `BRIDGE_TOKEN`, which can write every table in every world, East Winds' pages and lines included. The function does not confine the second client to `companion`; a leak on its site exposes the whole bridge. A token per client, the phone app's allowed only `companion` in a `songs` world, is a later package (review of #116, note 4).
 
 **The pocket read loosely.** FlowState takes from a Songbook pocket song only `id`, `title`, `lyric` and `lyricAt`. A fuller pocket (each song with `workDate, key, bpm, timeSignature, progressions, notes, modifiedAt`, its recording's metadata and a sketch list; the pocket with a top-level list of ids trashed on the Mac) is taken exactly as the lean one: `test/bridge/down.test.ts` applies both and compares the whole notebook.
 
 **From another site.** The phone app lives on its own Netlify site and rewrites its same-origin `/bridge` to `https://flowstate-journal.netlify.app/.netlify/functions/bridge` (a proxy, status 200). The function reads only the bearer, the method, the query string and the body; it never reads the host, the path, `Origin`, `Referer` or a forwarded header, so a proxied call is answered as a same-origin one (`test/bridge/function.test.ts`). It sends no CORS headers, and needs none behind the rewrite.
+
+## Sheets (Music Companion)
+
+Music Companion's Sheets (whole books, their tunes, later their backing tracks) reach its phone app's sixth tab through the same function and token (Music Companion's `docs/briefs/S6.md`). Everything is in world `songbook`. The Mac is the hub: it writes `bridge_sheets` directly with its own Atlas user, as it writes `bridge_down`; the phone app only reads it, through the function; the function only reads it.
+
+| | |
+|---|---|
+| Collection | `bridge_sheets`, the fifth entry of `COLLECTIONS`, by its whole name. The handler reaches it only through `sheetsRead()`, a view with `findOne` and `find` and nothing else (`bridge()` excludes it by type) |
+| Written by | Music Companion's Mac only. Never the function, never FlowState |
+| Worlds | A registered world of kind `songs`. Any other world, unknown or a novel, is `404` and `bridge_sheets` is not read |
+
+**Documents** (the world first in every `_id`, so no world reads another's; ids from `sheetIds` in `src/bridge/protocol.ts`):
+
+| `_id` | Holds |
+|---|---|
+| `songbook:index` | `{ world, stamp, sheets: [{ id, name, pages, hash, pageOffset? }], tunes: [{ id, rev }], trashed: [{ id, at }], blobs: [{ key, parts, bytes, type }], refused?, skipped? }` |
+| `songbook:tune:<id>` | `{ world, id, rev, row }`, `row` the tune as it travels (Music Companion's `TuneRow`) |
+| `songbook:blob:<key>:<part>` | `{ world, key, part, type, bytes, data }`, `data` binary, at most 1 MiB a part, `part` a number from 0 |
+
+**Blob keys** (`SHEET_BLOB_KEY`): `page.<sheetId>.<n>` (one part, part `0`, `image/png`; `n` the page, a whole number up to 9999 with no leading zero) or `backing.<tuneId>.<16 hex>` (the first 16 lowercase hex characters of the track file's sha-256; parts `0` up to `SHEET_PARTS_MAX - 1`, that is 39, in order; the audio's type). A sheet or tune id inside a key is `[A-Za-z0-9_-]{1,64}`: the Mac's ULIDs and the phone's UUIDs, never a `.` or a `:`. Every key matches `ROW_ID`.
+
+**Requests** (the bearer as every other: `401` without it and nothing read; `cache-control: no-store` on every answer):
+
+| Request | Answer |
+|---|---|
+| `GET ?op=sheets&world=songbook&stamp=<s>` | `{ world, stamp, unchanged: true }` when the stamp is the index's; else the index document's fields without its `_id`. `404` before the Mac's first publish (or a document there whose `world` is another's); `400` for a bad world or stamp |
+| `GET ?op=sheetTunes&world=songbook&ids=<a,b,...>` | `{ tunes: [{ id, rev, row }], more? }`, in the order asked. An unknown id is left out. At most 50 ids (`SHEET_TUNES_MAX`); 51, an empty list or id, an id not `ROW_ID`, or the same id twice is `400`. The answer stays under 4 MiB (`SHEET_TUNES_REPLY_MAX_BYTES`): the tunes that fit, in order, and `more` the ids still to ask for, in order (present only when some did not fit). A single tune too big for any answer is left out as an unknown id is, so the phone never asks for it forever |
+| `GET ?op=sheetBlob&world=songbook&key=<key>&part=<n>` | the part's bytes, `content-type` the stored type (an `image/*` or `audio/*` type, else `application/octet-stream`), `x-content-type-options: nosniff`. `404` when absent; `400` on a key that is not `SHEET_BLOB_KEY`, a part that is not a plain number from 0 to 39, or a page part other than 0 |
+
+**The blob guard.** The function builds the blob's id itself, `<world>:blob:<key>:<part>`, from the checked key and part, so no key can spell `songbook:index` or `songbook:tune:<id>` (`index`, `tune:<id>` and anything with a `:` are refused with `400` before the database is reached). The document found must also say it is that blob part (`world`, `key` and `part` equal to the request's, `data` bytes) or it is `404`.
+
+**Up: the `tunes` table.** In `OTHER_CLIENTS`, accepted only in a world of kind `songs` (`ONLY_IN_KIND`): in any other world it is acked `{ table: "tunes", id, rev, result: "refused", reason: "table" }` and nothing is written. Opaque to the function inside the envelope rules (id, `row.id` equals `id`, world, rev, 64 KiB a row, 200 a batch, the token), exactly as `companion`. Stored in `bridge_up` as `{ _id: "songbook:tunes:<id>", world, table: "tunes", id, rev, deleted, row, at }`, newest rev wins; the Mac merges it. Never in `bridge_sheets`. FlowState never writes or reads it: its outbox and pre-send check go by `TRAVELS`, and a stray outbox row of `tunes` leaves unsent (`test/bridge/outbox.test.ts`).
+
+Tests: `test/bridge/sheets.test.ts` (criteria `LS-S6a-1` to `LS-S6a-7`), against the fake driver.
 
 ## Setting it up (not run; Tommy's to do on the site and in Atlas)
 
@@ -115,7 +151,7 @@ Nothing else changed for it: `coll()`, its database and its four collections are
 **Whose Atlas user (Tommy, 2026-11-25): his existing all-databases user**, not a custom-role user. What follows from that:
 
 - `BRIDGE_MONGODB_URI` on the site is a **full-access string**: it can read and write every database in the cluster, Novel Companion's and Music Companion's included. Treat it as such (functions scope only, never in the repo, never on the phone).
-- The **only** thing keeping the function inside `flowstate_bridge` and its four collections is the function's own guard, `coll()` in `netlify/lib/bridge.ts`, and its tests (`test/bridge/function.test.ts`: any other database, any other collection name refused). Atlas will not stop it. **That guard must never be loosened**, and any change near it needs those tests to pass first.
+- The **only** thing keeping the function inside `flowstate_bridge` and its five collections is the function's own guard, `coll()` in `netlify/lib/bridge.ts`, and its tests (`test/bridge/function.test.ts`: any other database, any other collection name refused). Atlas will not stop it. **That guard must never be loosened**, and any change near it needs those tests to pass first.
 
 The custom role below stays as the narrower option, if he ever wants Atlas itself to hold the line.
 
@@ -129,6 +165,7 @@ Atlas custom roles take privileges on a database and a named collection. The fun
 | `flowstate_bridge.bridge_down` | `FIND` |
 | `flowstate_bridge.bridge_up` | `FIND`, `INSERT`, `UPDATE` |
 | `flowstate_bridge.bridge_clips` | `FIND`, `INSERT`, `UPDATE` |
+| `flowstate_bridge.bridge_sheets` | `FIND` |
 
 With the Atlas CLI (syntax from its documentation as I know it; not run, and not checked against this project's Atlas):
 
@@ -136,18 +173,19 @@ With the Atlas CLI (syntax from its documentation as I know it; not run, and not
 atlas customDbRoles create flowstateBridge \
   --privilege 'FIND@flowstate_bridge.bridge_worlds,FIND@flowstate_bridge.bridge_down' \
   --privilege 'FIND@flowstate_bridge.bridge_up,INSERT@flowstate_bridge.bridge_up,UPDATE@flowstate_bridge.bridge_up' \
-  --privilege 'FIND@flowstate_bridge.bridge_clips,INSERT@flowstate_bridge.bridge_clips,UPDATE@flowstate_bridge.bridge_clips'
+  --privilege 'FIND@flowstate_bridge.bridge_clips,INSERT@flowstate_bridge.bridge_clips,UPDATE@flowstate_bridge.bridge_clips' \
+  --privilege 'FIND@flowstate_bridge.bridge_sheets'
 atlas dbusers create --username flowstate-bridge --password '<generated>' --role flowstateBridge
 ```
 
 Or in the Atlas UI: Database Access, Custom Roles, Add New Custom Role, one Collection Actions row a line of the table above, then a database user with only that role.
 
-The desktop apps' own Atlas users need read and write on `flowstate_bridge`'s collections besides their own database: each writes its registry rows and pockets (`bridge_worlds`, `bridge_down`) and reads `bridge_up`; Music Companion also reads and removes `bridge_clips`.
+The desktop apps' own Atlas users need read and write on `flowstate_bridge`'s collections besides their own database: each writes its registry rows and pockets (`bridge_worlds`, `bridge_down`) and reads `bridge_up`; Music Companion also reads and removes `bridge_clips`, and writes and removes `bridge_sheets`.
 
 To check it once made (nothing here has been checked): with the function's string, a `find` on `novel_companion.characters` and an `insert` into `flowstate_bridge.bridge_worlds` must both fail with "not authorized", and an `insert` into `flowstate_bridge.bridge_up` must pass.
 
 ## Not verified
 
 - The custom role above, and that Atlas accepts it as written; that the desktop apps' own users have been given `flowstate_bridge`.
-- A real MongoDB: every test runs against `test/bridge/fake-mongo.ts`. The duplicate key code (11000) on a guarded insert, the `$lt` guarded update and the driver's bundling on Netlify (`external_node_modules = ["mongodb"]`) are as documented, not run.
+- A real MongoDB: every test runs against `test/bridge/fake-mongo.ts`. For Sheets: the `{ _id: { $in } }` find, and a blob's `data` coming back from the real driver as a BSON `Binary` (read by its `buffer` and `position`; the test uses the driver's own `Binary` class, cloned by the fake). The duplicate key code (11000) on a guarded insert, the `$lt` guarded update and the driver's bundling on Netlify (`external_node_modules = ["mongodb"]`) are as documented, not run.
 - The phone: a keepalive send as iOS hides the installed app (W0), and the function's request limit for clips.
